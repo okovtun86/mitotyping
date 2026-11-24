@@ -1,0 +1,4 @@
+-r requirements.txt
+streamlit>=1.50
+plotly>=5.22
+kimimaro>=5.0

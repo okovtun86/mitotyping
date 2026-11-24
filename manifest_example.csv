@@ -1,0 +1,5 @@
+path,sample_id,condition,replicate,z_um,y_um,x_um
+data/control_1.tif,control_1,control,1,0.3,0.1,0.1
+data/control_2.tif,control_2,control,2,0.3,0.1,0.1
+data/treated_1.tif,treated_1,treated,1,0.3,0.1,0.1
+data/treated_2.tif,treated_2,treated,2,0.3,0.1,0.1
