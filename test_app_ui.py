@@ -13,6 +13,13 @@ def main():
     assert not app.exception, [e.message for e in app.exception]
     assert not app.error, [e.value for e in app.error]
     assert len(app.get('plotly_chart')) >= 2
+    x_axis = next(s for s in app.selectbox if s.label == 'Horizontal dimension')
+    assert 'volume_um3' in x_axis.options and 'PC1' in x_axis.options
+    x_axis.select('volume_um3')
+    next(s for s in app.selectbox if s.label == 'Vertical dimension').select('sphericity')
+    app.run()
+    assert not app.exception, [e.message for e in app.exception]
+    assert not app.error, [e.value for e in app.error]
     next(b for b in app.button if b.label == 'Preview this mask').click().run()
     assert not app.exception, [e.message for e in app.exception]
     assert not app.error, [e.value for e in app.error]

@@ -8,7 +8,7 @@ import uuid
 import numpy as np
 import pandas as pd
 from scipy import ndimage as ndi
-from mitotyping import read_labels, apply_fragment_policy
+from mitotyping import read_labels, apply_fragment_policy, FEATURES
 from skeleton_analysis import analyze_skeleton
 from skeleton_options import SkeletonOptions
 
@@ -29,12 +29,38 @@ def read_results(directory):
     return frame, metadata
 
 
-def selection_key(event):
+def selection_key(event, trace_keys=None):
     points = event.get('selection', {}).get('points', [])
     if not points:
         return None
     data = points[-1].get('customdata', [])
-    return str(data[0]) if len(data) else None
+    if isinstance(data, str):
+        return data
+    if len(data):
+        return str(data[0])
+    # Some frontend versions omit customdata from selection payloads. Indices
+    # belong to an individual Plotly trace, not the filtered DataFrame as a whole.
+    curve = points[-1].get('curve_number', points[-1].get('curveNumber'))
+    index = points[-1].get('point_index', points[-1].get('point_number', points[-1].get('pointNumber')))
+    try:
+        if trace_keys is not None and curve is not None and index is not None and int(curve) >= 0 and int(index) >= 0:
+            return str(trace_keys[int(curve)][int(index)])
+    except (IndexError, ValueError, TypeError):
+        pass
+    return None
+
+
+def update_plot_selection(state, event, trace_keys=None):
+    """Run as the chart's on_select callback, before widgets are instantiated."""
+    key = selection_key(event, trace_keys)
+    if key is not None:
+        state['object_choice'] = key
+    return key
+
+
+def plot_axis_options(frame):
+    pcs = sorted([c for c in frame if c.startswith('PC') and c[2:].isdigit()], key=lambda c:int(c[2:]))
+    return pcs + [c for c in ('UMAP1','UMAP2') if c in frame] + [c for c in FEATURES if c in frame]
 
 
 def load_object(path, label_id, fraction=.99):
@@ -46,14 +72,62 @@ def load_object(path, label_id, fraction=.99):
     bounds = tuple(slice(max(0, s.start - 1), min(n, s.stop + 1))
                    for s, n in zip(slices[0], labels.shape))
     original = original[bounds]
-    if original.size > 10_000_000:
-        raise ValueError('Object crop exceeds the 10M voxel interactive limit; batch analysis remains available')
     retained, audit = apply_fragment_policy(original, fraction)
-    return original, retained, audit
+    original_shape = list(original.shape)
+    # Clean at full resolution first, then recrop. A remote discarded speck must
+    # not force a huge interactive crop. Keep the two displayed masks registered.
+    box = ndi.find_objects(retained.astype(np.uint8))[0]
+    kept_bounds = tuple(slice(max(0, s.start - 1), min(n, s.stop + 1)) for s,n in zip(box, retained.shape))
+    cropped_original = original[kept_bounds]
+    audit.update(original_crop_shape_zyx=original_shape,
+                 original_display_clipped_voxels=int(original.sum() - cropped_original.sum()),
+                 retained_crop_shape_zyx=list(retained[kept_bounds].shape),
+                 crop_origin_zyx=[int(a.start + b.start) for a,b in zip(bounds, kept_bounds)])
+    # Copy crops to release the large parent label/bounding-box arrays.
+    return cropped_original.copy(), retained[kept_bounds].copy(), audit
+
+
+def preview_factor(shape, budget):
+    """Smallest integer factor whose block-pooled output fits the voxel budget."""
+    if budget < 1:
+        raise ValueError('Preview voxel budget must be positive')
+    low, high = 1, max(shape)
+    while low < high:
+        middle = (low + high) // 2
+        size = int(np.prod([(int(n) + middle - 1) // middle for n in shape]))
+        if size <= budget:
+            high = middle
+        else:
+            low = middle + 1
+    return low
+
+
+def pool_preview(mask, factor):
+    """Any-occupied-voxel blocks retain thin structures; display is approximate.
+
+    Process Z slabs to avoid a padded full-volume copy. Partial edge blocks are
+    represented by full coarse voxels, another reason to avoid measuring this mask.
+    """
+    if factor == 1:
+        return mask
+    shape = tuple((n + factor - 1) // factor for n in mask.shape)
+    output = np.zeros(shape, bool)
+    y = np.arange(0, mask.shape[1], factor)
+    x = np.arange(0, mask.shape[2], factor)
+    for z in range(shape[0]):
+        plane = mask[z*factor:min((z+1)*factor,mask.shape[0])].any(axis=0)
+        output[z] = np.logical_or.reduceat(np.logical_or.reduceat(plane, y, axis=0), x, axis=1)
+    return output
 
 
 def preview_object(path, label_id, spacing, settings):
     original, mask, audit = load_object(path, label_id, settings.get('min_largest_component_fraction', .99))
+    original_spacing = np.asarray(spacing, dtype=float)
+    budget = int(settings.get('_preview_max_voxels', 2_000_000))
+    factor = preview_factor(mask.shape, budget)
+    native_shape = list(mask.shape)
+    original, mask = pool_preview(original, factor), pool_preview(mask, factor)
+    spacing = tuple(original_spacing * factor)
     options = SkeletonOptions(method=settings.get('skeleton_method', 'lee'),
         smoothing_um=settings.get('skeleton_smoothing_um', 0.),
         fill_cavities=settings.get('skeleton_fill_cavities', False),
@@ -64,7 +138,11 @@ def preview_object(path, label_id, spacing, settings):
         keep_largest=settings.get('keep_largest_skeleton_component', False),
         overlap=settings.get('backbone_overlap', 'any'), mode=settings.get('skeleton_mode', 'full'),
         options=options)
-    return dict(original=original, mask=mask, audit=audit, metrics=metrics, **artifacts)
+    return dict(original=original, mask=mask, audit=audit, metrics=metrics,
+                preview_info=dict(approximate=factor > 1, downsample_factor=factor,
+                    original_spacing_um=original_spacing.tolist(), display_spacing_um=list(spacing),
+                    full_resolution_crop_shape_zyx=native_shape, display_shape_zyx=list(mask.shape),
+                    voxel_budget=budget), **artifacts)
 
 
 def build_command(settings):

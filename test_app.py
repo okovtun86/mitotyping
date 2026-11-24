@@ -4,16 +4,71 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 import numpy as np
 import pandas as pd
 import tifffile
 from skimage.morphology import skeletonize
 from skeleton_options import SkeletonOptions, generate_skeleton
 from mitotyping import measure_object
-from app_support import selection_key, preview_object, build_command, read_results
+from app_support import (selection_key, preview_object, build_command, read_results, load_object,
+                         update_plot_selection, plot_axis_options, preview_factor, pool_preview)
 
 
 class AppBackendTests(unittest.TestCase):
+    def test_selection_callback_trace_fallback_and_reselect_same_point(self):
+        state = {'object_choice':'9'}
+        traces = [['0','2'],['1','47']]
+        event = {'selection':{'points':[{'curve_number':1,'point_index':1}]}}
+        self.assertEqual(update_plot_selection(state,event,traces),'47')
+        self.assertEqual(state['object_choice'],'47')
+        state['object_choice'] = '9'
+        update_plot_selection(state,event,traces)
+        self.assertEqual(state['object_choice'],'47')
+        update_plot_selection(state,{'selection':{'points':[]}},traces)
+        self.assertEqual(state['object_choice'],'47')
+        self.assertEqual(selection_key({'selection':{'points':[{'customdata':'123'}]}}),'123')
+
+    def test_features_are_axes_even_when_embeddings_exist(self):
+        frame = pd.DataFrame(columns=['PC10','UMAP2','volume_um3','PC2','PC1','sphericity'])
+        self.assertEqual(plot_axis_options(frame), ['PC1','PC2','PC10','UMAP2','volume_um3','sphericity'])
+
+    def test_remote_artifact_is_removed_before_preview_size_decision(self):
+        labels = np.zeros((225,225,225),np.uint8)
+        labels[2:7,2:7,2:11] = 1
+        labels[224,224,224] = 1
+        with patch('app_support.read_labels',return_value=labels):
+            original, retained, audit = load_object('mock.tif',1)
+            self.assertGreater(np.prod(audit['original_crop_shape_zyx']),10_000_000)
+            self.assertEqual(retained.shape,(7,7,11))
+            self.assertEqual(audit['original_voxel_count'],226)
+            self.assertEqual(audit['retained_voxel_count'],225)
+            self.assertEqual(audit['original_display_clipped_voxels'],1)
+            preview = preview_object('mock.tif',1,(.02,.02,.02),{'min_terminal_length':0})
+            self.assertEqual(preview['preview_info']['downsample_factor'],1)
+            self.assertFalse(preview['preview_info']['approximate'])
+
+    def test_large_preview_is_bounded_and_calibrated_without_changing_source(self):
+        z,y,x = np.indices((71,65,83))
+        labels = (((z-35)/31)**2+((y-32)/28)**2+((x-41)/37)**2<=1).astype(np.uint8)
+        original = labels.copy()
+        with patch('app_support.read_labels',return_value=labels):
+            preview = preview_object('mock.tif',1,(.04,.02,.02),
+                {'min_terminal_length':0,'_preview_max_voxels':1000})
+        info = preview['preview_info']
+        self.assertTrue(info['approximate'])
+        self.assertLessEqual(preview['mask'].size,1000)
+        np.testing.assert_allclose(info['display_spacing_um'],np.array([.04,.02,.02])*info['downsample_factor'])
+        self.assertEqual(preview['audit']['retained_voxel_count'],int(labels.sum()))
+        np.testing.assert_array_equal(labels,original)
+        factor = preview_factor((1,3,1000),50)
+        self.assertLessEqual(np.prod([(n+factor-1)//factor for n in (1,3,1000)]),50)
+        thin = np.zeros((5,5,9),bool)
+        thin[2,2,:] = True
+        pooled = pool_preview(thin,3)
+        self.assertTrue(pooled.any())
+        self.assertEqual(int(pooled.sum()),3)
+
     def setUp(self):
         self.mask = np.zeros((15, 19, 41), bool)
         self.mask[4:11, 6:13, 4:37] = True

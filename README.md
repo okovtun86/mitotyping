@@ -94,9 +94,11 @@ exercises the explorer, pre-run previews, comparison panel and object selection.
 - **All objects unassigned:** inspect QC and missing-feature exclusions before
   interpreting HDBSCAN output. Finding a cluster is not guaranteed or required.
 - **Port 8501 is busy:** add `--server.port 8502` and open the corresponding URL.
-- **Large objects:** previews have a 10M-voxel crop limit and read the original TIFF
-  before cropping. The app is a local exploratory tool, not a streaming large-volume
-  viewer. Batch extraction may need substantial RAM and CPU time.
+- **Large objects:** previews clean fragments and recrop at full resolution first,
+  then automatically downsample to the selected interactive voxel budget. Coarse
+  previews and their recomputed skeleton metrics are explicitly marked approximate;
+  saved features, PCA and full-resolution batch analysis are unchanged. Reading the
+  original TIFF and full-resolution component labeling can still require substantial RAM.
 
 ## Publish this project to GitHub (owner instructions)
 
@@ -204,12 +206,32 @@ The interface provides:
   compare alternative skeleton settings beside the saved-run baseline. Previews
   never update old feature tables, PCA coordinates or clustering assignments.
 
-Preview caches hold at most three objects, with a 10M-voxel crop limit. Source TIFFs
-are read as full stacks before cropping; this initial version does not stream large
-stacks. Display surfaces may use coarser mesh sampling, but measurements use the
-full-resolution masks. Source TIFFs must remain accessible at the paths recorded
-in assignments.csv. Baseline skeletons are recomputed with recorded settings and
-current source files/libraries; old data are not silently migrated or recalculated.
+Both plot axes include PCA/UMAP coordinates and all 15 measured features, so plots
+such as volume versus sphericity or skeleton length versus branching are available
+without recalculating an embedding. Point selection updates the object in the lower
+panel through a chart callback; trace-local indices are mapped to the original
+sample/label identity. The object dropdown remains available for direct selection.
+
+Preview caches hold at most three objects. Source TIFFs are read as full stacks,
+and fragment cleanup is performed at full resolution before recropping to the
+retained component with a one-voxel margin. This removes the large viewing extent
+caused by distant discarded pixels. The original-label view is restricted to this
+same crop; the audit reports any original voxels outside it.
+
+If the retained crop still exceeds the interactive budget (default 2 million voxels;
+selectable from 0.25 to 5 million), the preview uses any-occupied-voxel block pooling.
+Display voxel spacing is multiplied by the pooling factor to preserve physical
+calibration. Thin structures remain visible, but apparent thickness, topology and
+extent can change, especially at partial edge blocks. Skeletons are recomputed on
+this coarse grid, and their preview metrics are approximate. A warning identifies
+the resolution factor and shape. These previews never overwrite the full-resolution
+feature table or PCA/clustering results; batch calculations are unchanged.
+
+Full-resolution source reading and connected-component cleanup still require RAM;
+this initial version does not stream large stacks. Display surfaces may additionally
+use coarser mesh sampling. Source TIFFs must remain accessible at their recorded
+paths. Baseline previews use recorded run settings and current files/libraries;
+changing preview resolution is not a recalculation of the saved batch analysis.
 
 A small, explicitly synthetic example is provided under `app_demo/` in this working
 copy. To create it on another installation, run `python create_app_demo.py`, then

@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from skimage.measure import marching_cubes
 from skan.csr import skeleton_to_csgraph
-from app_support import ROOT, read_results, selection_key, preview_object, start_job
+from app_support import ROOT, read_results, preview_object, start_job, update_plot_selection, plot_axis_options
 from mitotyping import FEATURES, DEFAULT_MODEL_FEATURES
 
 st.set_page_config(page_title='Mitotyping workbench', layout='wide')
@@ -24,6 +24,7 @@ def cached_results(directory, modified):
 
 @st.cache_data(max_entries=3, show_spinner=False)
 def cached_preview(path, label, spacing, settings_json, modified):
+    """Preview schema 2: recropped masks, adaptive resolution and display spacing."""
     result = preview_object(path, label, spacing, json.loads(settings_json))
     # Skan's diagnostic DataFrame is not needed in the browser.
     result.pop('classification', None)
@@ -152,36 +153,51 @@ def config_panel():
             st.warning(str(error))
 
 
+def on_population_select(chart_key, trace_keys):
+    # Selection callbacks run before the rerun and before the object widget.
+    update_plot_selection(st.session_state, st.session_state.get(chart_key, {}), trace_keys)
+
+
+def preview_notice(data, label):
+    info = data['preview_info']
+    if info['approximate']:
+        st.warning(f"{label}: approximate {info['downsample_factor']}x block-downsampled preview "
+                   f"({tuple(info['display_shape_zyx'])} voxels). The skeleton is recomputed on this coarse grid; "
+                   'its preview metrics are approximate. Saved features, PCA and batch measurements stay full resolution.')
+    clipped = data['audit'].get('original_display_clipped_voxels', 0)
+    if clipped:
+        st.caption(f'{label}: {clipped:,} discarded original-label voxels lie outside the retained-component viewing crop.')
+
+
 def inspect(frame, metadata, result_directory):
     args = metadata.get('arguments', {})
     st.subheader('Linked population and object explorer')
-    axes = [c for c in frame if c.startswith('PC') and c[2:].isdigit()] + [c for c in ('UMAP1','UMAP2') if c in frame]
+    axes = plot_axis_options(frame)
     a, b, c = st.columns(3)
     xaxis = a.selectbox('Horizontal dimension', axes or FEATURES, index=0)
     y_options = axes or FEATURES
     yaxis = b.selectbox('Vertical dimension', y_options, index=min(1,len(y_options)-1))
-    color = c.selectbox('Color by', ['cluster', 'condition', 'qc_eligible'] + FEATURES)
+    color = c.selectbox('Color by', [k for k in ['cluster', 'condition', 'qc_eligible'] + FEATURES if k in frame])
+    st.caption('Both axes can be PCA coordinates, UMAP coordinates, or any of the 15 measured features. '
+               'Click a point to load that exact sample and label below.')
     statuses = st.multiselect('Assignment status / clusters', sorted(frame.cluster.unique()), default=sorted(frame.cluster.unique()))
     subset = frame.loc[frame.cluster.isin(statuses)].copy()
     if subset.empty:
         st.info('No objects match this filter.')
         return
     plotted = subset.dropna(subset=[xaxis, yaxis])
-    chosen = None
     if not plotted.empty:
         plot_frame = plotted.copy()
         if color == 'qc_eligible':
             plot_frame[color] = plot_frame[color].astype(str)
         fig = px.scatter(plot_frame, x=xaxis, y=yaxis, color=color, custom_data=['object_key'],
-            hover_data=['sample_id','label_id','cluster'], opacity=.75)
-        fig.update_layout(height=480, clickmode='event+select', dragmode='select')
-        event = st.plotly_chart(fig, width='stretch', on_select='rerun', selection_mode='points',
-                               key=f'population_{result_directory}_{xaxis}_{yaxis}_{color}')
-        chosen = selection_key(event)
-        signature = (result_directory, xaxis, yaxis, color, chosen)
-        if chosen is not None and st.session_state.get('last_plot_selection') != signature:
-            st.session_state['object_choice'] = chosen
-            st.session_state['last_plot_selection'] = signature
+            hover_data=['sample_id','label_id','cluster'], opacity=.9,
+            color_continuous_scale='Viridis')
+        fig.update_layout(height=480, clickmode='event+select', dragmode='pan')
+        trace_keys = [[str(row[0]) for row in trace.customdata] for trace in fig.data]
+        chart_key = f'population_{result_directory}_{xaxis}_{yaxis}_{color}'
+        st.plotly_chart(fig, width='stretch', on_select=lambda: on_population_select(chart_key, trace_keys),
+                        selection_mode=('points','box','lasso'), key=chart_key)
     else:
         st.info('These objects have no coordinates for this plot. They can still be inspected below.')
     options = subset.object_key.tolist()
@@ -199,9 +215,13 @@ def inspect(frame, metadata, result_directory):
         return
     spacing = tuple(float(row[k]) for k in ('z_um','y_um','x_um'))
     source_modified = source_path.stat().st_mtime_ns
+    budget = st.select_slider('Interactive preview voxel budget', options=[250_000, 1_000_000, 2_000_000, 5_000_000],
+                              value=2_000_000, format_func=lambda n:f'{n/1_000_000:g} million')
+    preview_settings = {**args, '_preview_max_voxels':budget}
     with st.spinner('Loading this instance and reproducing the saved-run skeleton...'):
         baseline = cached_preview(str(source_path), int(row.label_id), spacing,
-                                   json.dumps(args, sort_keys=True), source_modified)
+                                   json.dumps(preview_settings, sort_keys=True), source_modified)
+    preview_notice(baseline, 'Baseline')
     st.caption('Baseline is recomputed from the recorded run settings and current source TIFF. '
                'Results and source files are never overwritten by previews.')
     stage = st.selectbox('Skeleton stage to display', ['kept','pruned','raw','backbone'])
@@ -219,9 +239,9 @@ def inspect(frame, metadata, result_directory):
         scale = b.number_input('Preview TEASAR scale', min_value=.01, value=1.5)
         const = c.number_input('Preview TEASAR constant (um)', min_value=0., value=.05, step=.01)
         compare = st.form_submit_button('Compute comparison')
-    identity = (result_directory, key)
+    identity = (result_directory, key, budget)
     if compare:
-        settings = {**args, 'skeleton_method':method, 'skeleton_smoothing_um':sigma,
+        settings = {**preview_settings, 'skeleton_method':method, 'skeleton_smoothing_um':sigma,
                     'skeleton_fill_cavities':fill, 'min_terminal_length':terminal,
                     'teasar_scale':scale, 'teasar_const_um':const}
         with st.spinner('Computing comparison...'):
@@ -231,11 +251,15 @@ def inspect(frame, metadata, result_directory):
     stored = st.session_state.get('comparison')
     comparison = stored[1] if stored and stored[0] == identity else None
     a, b = st.columns(2)
-    a.write('Saved-run baseline')
-    a.plotly_chart(view3d(baseline[mask_view], baseline[stage], spacing), width='stretch', key='baseline3d')
+    a.write('Baseline preview (saved-run settings)')
+    baseline_figure = view3d(baseline[mask_view], baseline[stage], baseline['preview_info']['display_spacing_um'])
+    baseline_figure.update_layout(meta={'object_key':key, 'sample_id':str(row.sample_id), 'label_id':int(row.label_id)})
+    a.plotly_chart(baseline_figure, width='stretch', key=f'baseline3d_{result_directory}_{key}')
     if comparison is not None:
         b.write('Comparison preview — not used in the saved PCA')
-        b.plotly_chart(view3d(comparison[mask_view], comparison[stage], spacing), width='stretch', key='comparison3d')
+        preview_notice(comparison, 'Comparison')
+        b.plotly_chart(view3d(comparison[mask_view], comparison[stage], comparison['preview_info']['display_spacing_um']),
+                       width='stretch', key=f'comparison3d_{result_directory}_{key}')
         keys = ['skeleton_length_um','branch_count','branch_point_count','endpoint_count',
                 'graph_cycle_rank','closed_loop_count','skeleton_retained_fraction','skeleton_source_changed_voxels']
         st.dataframe({'Baseline':{k:baseline['metrics'].get(k) for k in keys},
@@ -259,6 +283,10 @@ def inspect(frame, metadata, result_directory):
 
 def standalone_preview_panel():
     st.subheader('Inspect a mask before launching a batch')
+    previous = st.session_state.get('standalone_preview')
+    if previous is not None and 'preview_info' not in previous[0]:
+        del st.session_state['standalone_preview']
+        st.info('The preview format was updated; recompute this mask preview.')
     with st.form('standalone_preview_form'):
         path = st.text_input('Instance-label TIFF to preview', str(ROOT / 'app_demo/labels/demo_branching_8.tif'))
         a, b, c, d = st.columns(4)
@@ -288,6 +316,8 @@ def standalone_preview_panel():
             st.error(str(error))
     if 'standalone_preview' in st.session_state:
         data,spacing,settings,path,label = st.session_state['standalone_preview']
+        preview_notice(data, 'Pre-run preview')
+        spacing = data['preview_info']['display_spacing_um']
         st.caption(f'Preview: {path} | label {label} | {settings}. No batch results are changed.')
         a,b = st.columns(2)
         a.write('Initial skeleton')
